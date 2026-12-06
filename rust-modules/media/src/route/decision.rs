@@ -4461,6 +4461,8 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     // reusing an id here would make a late completion an ABA match for the next fixture/session.
     control.pending_user = None;
     control.claimed_user = None;
+    *REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
+    *FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
     control.displaced_pick = false;
     control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
@@ -14459,6 +14461,87 @@ pub fn subtitles_burned(ps: &PlaybackSession) -> bool {
 /// `player::route_fx::sync_side_reader`, which only states the want; the pump hands it to the feed).
 fn sync_side_reader(ps: &mut PlaybackSession) {
     crate::player::route_fx::sync_side_reader(ps, side_reader_target(ps));
+}
+
+/// The encoder whose transport failure already asked for the server burn. One rebuild per
+/// encoder: a rejected burn rolls the refusal back, and the flag that killed the stream stays
+/// up, so without this the next frame would ask again.
+static REMUX_READER_BURN_FOR: Mutex<String> = Mutex::new(String::new());
+/// The encoder a failed range reopen already stopped. The flag stays up for the life of the
+/// Engine, and each frame must not start another stop worker.
+static FAILED_REOPEN_STOPPED: Mutex<String> = Mutex::new(String::new());
+
+/// A range reopen of the live server transcode failed. The reopen is another GET of the same
+/// start URL — its `session` is this encoder — and PMS starts a second transcoder for it when
+/// `start.mkv` answers the Range with 200 (#1329). Stop that session, once, so the encoder does
+/// not keep a stream slot (`Client::transcode_stop`, the same stop a play that never started
+/// its transcoder uses).
+pub fn stop_failed_reopen_session(ps: &PlaybackSession) {
+    if !is_transcoding(ps) {
+        return;
+    }
+    let session = ps.tsession.clone();
+    if session.is_empty() {
+        return;
+    }
+    {
+        let stopped = FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
+        if *stopped == session {
+            return;
+        }
+    }
+    let Some(client) = cur_client(ps) else { return };
+    crate::player::log("transcode: range reopen failed; stopping the session it restarted");
+    *FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = session.clone();
+    stop_encoder_session(client, session);
+}
+
+/// Whether a user retranscode is queued or its claim is still in flight. The burn rebuild is
+/// that intent; while it is the answer the transport failure must not also fail the Engine.
+fn retranscode_outstanding() -> bool {
+    let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+    if control.pending_user == Some(UserRouteIntent::Retranscode) {
+        return true;
+    }
+    control.flight.is_some()
+        && control
+            .claimed_user
+            .as_ref()
+            .is_some_and(|(_, intent, _, _)| *intent == UserRouteIntent::Retranscode)
+}
+
+/// The live route is a server remux and the side reader is up when the stream dies. An embedded
+/// subtitle has no other route over a remux (PMS cannot carry it, and `/library/streams` answers
+/// 501 for embedded ASS), so the failure is [`side_subtitles_failed`]: the refusal sticks for the
+/// item and the stream is rebuilt as the server burn at the current position. Returns whether
+/// that rebuild is the answer, queued or in flight. A second failure — the burn already refused,
+/// or this encoder's one rebuild already asked — returns false and the caller fails the Engine.
+pub fn adopt_remux_side_reader_transport_failure(ps: &mut PlaybackSession) -> bool {
+    if !is_remux(ps) || !crate::player::route_fx::side_reader_active(ps) {
+        return false;
+    }
+    if retranscode_outstanding() {
+        return true;
+    }
+    let session = ps.tsession.clone();
+    {
+        let diverted = REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner());
+        if !session.is_empty() && *diverted == session {
+            return false;
+        }
+    }
+    side_subtitles_failed(ps);
+    if retranscode_outstanding() {
+        crate::player::log(
+            "remux: the stream died while the side reader is reading the Part; the server burns the subtitle from here",
+        );
+        if !session.is_empty() {
+            *REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner()) = session;
+        }
+        true
+    } else {
+        false
+    }
 }
 
 /// **The side reader gave up** (every reopen failed, the Part has no such track, or it could not
