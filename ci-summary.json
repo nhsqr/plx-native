@@ -1,6 +1,6 @@
 {
  "flaky": [],
- "generated": "2026-12-08T10:01:29Z",
+ "generated": "2026-12-08T10:06:39Z",
  "metrics": [
   {
    "change30_pct": null,
@@ -12,9 +12,9 @@
    "id": "push_wait",
    "kind": "wait",
    "label": "Wait after merge",
-   "n_now": 2,
+   "n_now": 1,
    "n_prev": 0,
-   "now": 554.0,
+   "now": 540,
    "prev7": null,
    "shown": true,
    "state": "new",
