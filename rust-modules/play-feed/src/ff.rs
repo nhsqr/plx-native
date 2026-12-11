@@ -1490,16 +1490,23 @@ fn avio_stopped(s: &mut AvioState) -> c_int {
 /// transport failure.
 pub const BODY_HEAL_ATTEMPTS: u8 = 3;
 
+/// An unsized body that has already failed must not be reopened. A progressive transcode
+/// (`start.mkv`) has no length (`size` of `-1`, or `0` when the server said none); a Range GET
+/// restarts it from the head. A known length is not this refusal, failed or not.
+pub(crate) fn unsized_reopen_refused(size: i64, failed: bool) -> bool {
+    size <= 0 && failed
+}
+
 /// A cut curl body may be reopened at `off` only when the resource has a known length and `off`
 /// is still inside it. An unsized body is a progressive transcode (`start.mkv`): a Range GET
 /// restarts it from the head and must not be sent.
 pub(crate) fn curl_cut_may_reopen(size: i64, off: i64) -> bool {
-    size > 0 && off >= 0 && off < size
+    !unsized_reopen_refused(size, true) && off >= 0 && off < size
 }
 
 #[cfg(test)]
 mod curl_cut_reopen_tests {
-    use super::curl_cut_may_reopen;
+    use super::{curl_cut_may_reopen, unsized_reopen_refused};
 
     /// A progressive transcode has no length. Reopening it at a byte is the GET that makes PMS
     /// start a second transcoder (`start.mkv` answers Range with 200).
@@ -1511,6 +1518,17 @@ mod curl_cut_reopen_tests {
         assert!(curl_cut_may_reopen(8, 4));
         assert!(!curl_cut_may_reopen(8, 8), "at the length is the end, not a cut");
         assert!(!curl_cut_may_reopen(8, -1));
+    }
+
+    /// The refusal both transports share: no length, and the body has already failed.
+    #[test]
+    fn an_unsized_body_that_already_failed_is_not_reopened() {
+        for size in [-1, 0] {
+            assert!(unsized_reopen_refused(size, true), "{size}");
+            assert!(!unsized_reopen_refused(size, false), "a live unsized body may still be opened: {size}");
+        }
+        assert!(!unsized_reopen_refused(8, true), "a known length is healed on its own terms");
+        assert!(!unsized_reopen_refused(8, false));
     }
 }
 
@@ -1702,7 +1720,7 @@ pub extern "C" fn read_cb(op: *mut c_void, dst: *mut u8, n: c_int) -> c_int {
                         if cs.seek(s.off) {
                             continue;
                         }
-                    } else if direct_play && cut && s.size < 0 {
+                    } else if direct_play && unsized_reopen_refused(s.size, cut) {
                         cs.note_reopen_unsent(s.off);
                     }
                 }
@@ -1816,6 +1834,16 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
                 port,
                 path,
             } => {
+                // An unsized body that already died is a progressive transcode, on plain HTTP
+                // the same as on curl. libavformat heals a read error by calling this, and the
+                // GET would start a second transcoder. `!sized` accepts a 200, so the refusal
+                // has to land before the request, not after the status.
+                if unsized_reopen_refused(s.size, s.io_failed) {
+                    plx_base::eventlog::log(
+                        "ff: seek_cb reopen refused: unsized body already failed",
+                    );
+                    return -1;
+                }
                 plx_net::stream::http_close(*hs);
                 let origin = Origin::http(&host.to_string_lossy(), *port);
                 let from = path.to_string_lossy().into_owned();
@@ -1884,7 +1912,7 @@ pub extern "C" fn seek_cb(op: *mut c_void, offset: i64, whence: c_int) -> i64 {
             // session in the URL. Refuse before the request; the failure is recorded so the
             // player stops that session.
             Src::Curl(cs) => {
-                if s.size < 0 && cs.body_failure().is_some() {
+                if unsized_reopen_refused(s.size, cs.body_failure().is_some()) {
                     cs.note_reopen_unsent(target);
                     false
                 } else {

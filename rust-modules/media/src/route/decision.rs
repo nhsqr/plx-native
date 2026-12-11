@@ -3215,6 +3215,13 @@ pub(super) struct PlayerControl {
     /// simply stops matching. No wall-clock dwell: none exists anywhere in Auto's source gate.
     /// Cleared by a new playback request.
     original_refused_on: Option<String>,
+    /// The encoder whose remux transport failure already asked for the server burn. One rebuild
+    /// per encoder: a rejected burn rolls the refusal back, and the flag that killed the stream
+    /// stays up, so without this the next frame would ask again. Cleared by a new playback request.
+    burn_asked_for: Option<String>,
+    /// The encoder a failed range reopen already stopped. The flag stays up for that encoder, and
+    /// each frame must not start another stop worker. Cleared by a new playback request.
+    reopen_stopped: Option<String>,
 }
 
 impl PlayerControl {
@@ -3275,6 +3282,8 @@ static PLAYER_CONTROL: std::sync::Mutex<PlayerControl> = std::sync::Mutex::new(P
     timeline: None,
     reported_timeline: None,
     original_refused_on: None,
+    burn_asked_for: None,
+    reopen_stopped: None,
 });
 
 fn advance_route(active: &mut ActiveEncoderState) {
@@ -3460,6 +3469,8 @@ fn begin_playback_request() -> Option<u64> {
     control.pending_auto = None;
     control.pending_seek_ns = None;
     control.original_refused_on = None;
+    control.burn_asked_for = None;
+    control.reopen_stopped = None;
     if let Some(fallback) = fallback {
         control.resolve_fallback = Some(fallback);
     }
@@ -4547,8 +4558,6 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     // reusing an id here would make a late completion an ABA match for the next fixture/session.
     control.pending_user = None;
     control.claimed_user = None;
-    *REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
-    *FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = String::new();
     control.displaced_pick = false;
     control.pending_memos = PickMemos::NONE;
     control.pending_auto = None;
@@ -4563,6 +4572,8 @@ pub fn reset_player_control_for_test(ps: &PlaybackSession) {
     control.timeline = None;
     control.reported_timeline = None;
     control.original_refused_on = None;
+    control.burn_asked_for = None;
+    control.reopen_stopped = None;
 }
 
 /// **Candidate encoder names are allocated HERE, process-globally, and that is the whole point.**
@@ -14596,14 +14607,6 @@ fn sync_side_reader(ps: &mut PlaybackSession) {
     crate::player::route_fx::sync_side_reader(ps, side_reader_target(ps));
 }
 
-/// The encoder whose transport failure already asked for the server burn. One rebuild per
-/// encoder: a rejected burn rolls the refusal back, and the flag that killed the stream stays
-/// up, so without this the next frame would ask again.
-static REMUX_READER_BURN_FOR: Mutex<String> = Mutex::new(String::new());
-/// The encoder a failed range reopen already stopped. The flag stays up for the life of the
-/// Engine, and each frame must not start another stop worker.
-static FAILED_REOPEN_STOPPED: Mutex<String> = Mutex::new(String::new());
-
 /// A range reopen of the live server transcode failed. The reopen is another GET of the same
 /// start URL — its `session` is this encoder — and PMS starts a second transcoder for it when
 /// `start.mkv` answers the Range with 200 (#1329). Stop that session, once, so the encoder does
@@ -14617,15 +14620,15 @@ pub fn stop_failed_reopen_session(ps: &PlaybackSession) {
     if session.is_empty() {
         return;
     }
+    let Some(client) = cur_client(ps) else { return };
     {
-        let stopped = FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner());
-        if *stopped == session {
+        let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        if control.reopen_stopped.as_deref() == Some(session.as_str()) {
             return;
         }
+        control.reopen_stopped = Some(session.clone());
     }
-    let Some(client) = cur_client(ps) else { return };
     crate::player::log("transcode: range reopen failed; stopping the session it restarted");
-    *FAILED_REOPEN_STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = session.clone();
     stop_encoder_session(client, session);
 }
 
@@ -14649,19 +14652,30 @@ fn retranscode_outstanding() -> bool {
 /// item and the stream is rebuilt as the server burn at the current position. Returns whether
 /// that rebuild is the answer, queued or in flight. A second failure — the burn already refused,
 /// or this encoder's one rebuild already asked — returns false and the caller fails the Engine.
+///
+/// An unproven Original trial is not this path: its rollback already answers the dead open, and
+/// a burn queued here would skip that rollback while the claim waits for `Stable`. A burn this
+/// encoder already handed off is still the answer after subtitles go Off and the reader stops.
 pub fn adopt_remux_side_reader_transport_failure(ps: &mut PlaybackSession) -> bool {
+    let session = ps.tsession.clone();
+    // Drop the lock before `retranscode_outstanding`, which takes `PLAYER_CONTROL` itself.
+    let burn_asked = {
+        let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        !session.is_empty() && control.burn_asked_for.as_deref() == Some(session.as_str())
+    };
+    if burn_asked {
+        // Still queued or in flight: keep waiting, even with the reader stopped. Refused: the
+        // failure ladder runs, and this encoder is not asked for a second burn.
+        return retranscode_outstanding();
+    }
+    if original_recovery_pending() {
+        return false;
+    }
     if !is_remux(ps) || !crate::player::route_fx::side_reader_active(ps) {
         return false;
     }
     if retranscode_outstanding() {
         return true;
-    }
-    let session = ps.tsession.clone();
-    {
-        let diverted = REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner());
-        if !session.is_empty() && *diverted == session {
-            return false;
-        }
     }
     side_subtitles_failed(ps);
     if retranscode_outstanding() {
@@ -14669,7 +14683,8 @@ pub fn adopt_remux_side_reader_transport_failure(ps: &mut PlaybackSession) -> bo
             "remux: the stream died while the side reader is reading the Part; the server burns the subtitle from here",
         );
         if !session.is_empty() {
-            *REMUX_READER_BURN_FOR.lock().unwrap_or_else(|e| e.into_inner()) = session;
+            let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+            control.burn_asked_for = Some(session);
         }
         true
     } else {
@@ -16272,6 +16287,31 @@ pub(crate) fn resolve_refused_preview_for_test(ps: &mut PlaybackSession) {
     test_support::apply_plan(ps, plan, "trailer");
     crate::route::resolve_as_preview_for_test(ps);
     plx_plex::plex::reset_servers_for_test();
+}
+
+#[cfg(test)]
+mod encoder_mark_tests {
+    use super::*;
+
+    /// A new playback request drops the encoder marks the previous item left behind. They live on
+    /// [`PlayerControl`] beside `original_refused_on`, and a later item must not inherit either.
+    #[test]
+    fn a_new_playback_request_forgets_the_encoder_marks() {
+        let _serial = plx_base::testlock::serial();
+        reset_player_control_for_test(&PlaybackSession::IDLE);
+        {
+            let mut control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+            control.burn_asked_for = Some("encoder-a".to_owned());
+            control.reopen_stopped = Some("encoder-b".to_owned());
+            assert_eq!(control.phase, ControlPhase::Stable);
+        }
+        assert!(begin_playback_request().is_some(), "a Stable route admits a new request");
+        let control = PLAYER_CONTROL.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(control.burn_asked_for.is_none(), "the burn mark does not follow the next item");
+        assert!(control.reopen_stopped.is_none(), "the reopen stop does not follow the next item");
+        drop(control);
+        reset_player_control_for_test(&PlaybackSession::IDLE);
+    }
 }
 
 #[cfg(test)]
