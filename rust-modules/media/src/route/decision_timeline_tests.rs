@@ -2120,9 +2120,11 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
     ];
     ps.queue = initial.clone();
 
-    assert!(!apply_refreshed_queue(&mut ps, "99", 4, initial.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, sid, "99", 4, initial.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, ServerId::from_raw(2), "88", 4, initial.clone()));
     assert!(!apply_refreshed_queue(
         &mut ps,
+        sid,
         "88",
         4,
         vec![plx_plex::plex::QueueRow { item_id: 7001, sid, rk: "101".into(), kind: "episode".into(), ..Default::default() }],
@@ -2130,6 +2132,7 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
     assert!(
         !apply_refreshed_queue(
             &mut ps,
+            sid,
             "88",
             4,
             vec![plx_plex::plex::QueueRow { item_id: 9999, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() }],
@@ -2143,7 +2146,7 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
         plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
         plx_plex::plex::QueueRow { item_id: 7003, sid, rk: "103".into(), kind: "episode".into(), ..Default::default() },
     ];
-    assert!(apply_refreshed_queue(&mut ps, "88", 4, updated.clone()));
+    assert!(apply_refreshed_queue(&mut ps, sid, "88", 4, updated.clone()));
     assert_eq!(ps.pq_version, 4);
     assert_eq!(ps.queue.len(), 3);
     assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
@@ -2152,8 +2155,8 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
     let stale = vec![
         plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
     ];
-    assert!(!apply_refreshed_queue(&mut ps, "88", 3, stale.clone()));
-    assert!(!apply_refreshed_queue(&mut ps, "88", 0, stale));
+    assert!(!apply_refreshed_queue(&mut ps, sid, "88", 3, stale.clone()));
+    assert!(!apply_refreshed_queue(&mut ps, sid, "88", 0, stale));
     assert_eq!((ps.pq_version, ps.queue.len()), (4, 3));
     assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("103"));
 
@@ -2161,7 +2164,7 @@ fn apply_refreshed_queue_updates_version_and_up_next_and_refuses_mismatch() {
         plx_plex::plex::QueueRow { item_id: 7002, sid, rk: "102".into(), kind: "episode".into(), ..Default::default() },
         plx_plex::plex::QueueRow { item_id: 7004, sid, rk: "104".into(), kind: "episode".into(), ..Default::default() },
     ];
-    assert!(apply_refreshed_queue(&mut ps, "88", 4, reordered_same_version));
+    assert!(apply_refreshed_queue(&mut ps, sid, "88", 4, reordered_same_version));
     assert_eq!(ps.pq_version, 4);
     assert_eq!(up_next(&ps).map(|u| u.rk.as_str()), Some("104"));
 }
@@ -2413,10 +2416,170 @@ fn external_player_readout_maps_idle_preview_resolving_playing_paused_and_stoppe
     ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
     ps.begin_attempt_view(RouteStartAttempt::fixture_n(3), crate::player::attempt_view::Backend::Feed);
     ps.step_readout(crate::player::readout::ReadoutEvent::ReloadSeek { target_ns: 0 });
-    assert_eq!(external_player_readout(&ps).time_ms, 0, "reload-seek to 0 must not fall back to requested_resume_ns");
+    let reload_zero = external_player_readout(&ps);
+    assert_eq!(reload_zero.state, ExternalPlaybackState::Buffering);
+    assert!(reload_zero.continuing);
+    assert_eq!(reload_zero.time_ms, 0, "reload-seek to 0 must not fall back to requested_resume_ns");
 
     ps.preview = true;
     assert_eq!(external_player_readout(&ps).state, ExternalPlaybackState::Stopped);
+    plx_plex::plex::reset_servers_for_test();
+}
+
+#[test]
+fn external_player_readout_preserves_queue_across_resolving_and_feed_reload() {
+    let mut ps = PlaybackSession::IDLE;
+    let _g = fresh_registry(&mut ps);
+    reset_player_control_for_test(&ps);
+    PLAY_BUSY.store(false, Ordering::SeqCst);
+
+    let reg_sid = plx_plex::plex::register_for_test("mach-pq", "127.0.0.1", 32400, "tok", "cid");
+    let rows = vec![
+        plx_plex::plex::QueueRow { item_id: 28840, sid: reg_sid, rk: "2116".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 28841, sid: reg_sid, rk: "2117".into(), ..Default::default() },
+        plx_plex::plex::QueueRow { item_id: 28842, sid: reg_sid, rk: "2118".into(), ..Default::default() },
+    ];
+    ps.install_backends(plx_playback_contract::BackendSet::FEED);
+    ps.cur_sid = reg_sid;
+    ps.cur_rk = "2116".into();
+    ps.pq_id = "4283".into();
+    ps.pq_item_id = "28840".into();
+    ps.pq_version = 1;
+    ps.queue = rows.clone();
+
+    // 1. Queue-item switch while Resolving preserves pq_id, target pq_item_id, pq_version, and neighbors.
+    let pending = super::super::queue_navigation::QueueContinuation::capture(&ps, &rows[1])
+        .expect("target queue row captured")
+        .pending_identity();
+    PLAY_BUSY.store(true, Ordering::SeqCst);
+    ps.queue.clear();
+    ps.pending_queue = Some(pending);
+    ps.requested_resume_ns = 0;
+    ps.request = Some(PlaybackRequest {
+        sid: reg_sid,
+        rk: "2117".into(),
+        part: String::new(),
+        vcodec: String::new(),
+        acodec: String::new(),
+        title: String::new(),
+        ctx: String::new(),
+        preview: false,
+        live: None,
+        version: None,
+        show_rk: String::new(),
+        adopted_play_queue: None,
+    });
+    let queue_switch_resolving = external_player_readout(&ps);
+    assert_eq!(queue_switch_resolving.state, ExternalPlaybackState::Buffering);
+    assert!(queue_switch_resolving.continuing);
+    assert_eq!(queue_switch_resolving.rk, "2117");
+    assert_eq!(queue_switch_resolving.key, "/library/metadata/2117");
+    assert_eq!(
+        (
+            queue_switch_resolving.pq_id.as_str(),
+            queue_switch_resolving.pq_item_id.as_str(),
+            queue_switch_resolving.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+    assert_eq!((queue_switch_resolving.has_prev, queue_switch_resolving.has_next), (true, true));
+
+    // 2. Unrelated new item (no pending_queue, no adopted_play_queue) must NOT leak outgoing pq_id.
+    ps.pending_queue = None;
+    let unrelated_resolving = external_player_readout(&ps);
+    assert_eq!(unrelated_resolving.state, ExternalPlaybackState::Buffering);
+    assert_eq!(unrelated_resolving.rk, "2117");
+    assert_eq!(
+        (
+            unrelated_resolving.pq_id.as_str(),
+            unrelated_resolving.pq_item_id.as_str(),
+            unrelated_resolving.pq_version,
+        ),
+        ("", "", 0)
+    );
+
+    // 3. Same-item re-resolve while Resolving preserves ps.pq_id / ps.pq_item_id / ps.pq_version
+    //    even when the cloned request carries a matching adopted_play_queue, while a different
+    //    adopted_play_queue supersedes the outgoing queue identity.
+    ps.request.as_mut().unwrap().rk = "2116".into();
+    let same_item_resolving = external_player_readout(&ps);
+    assert_eq!(same_item_resolving.state, ExternalPlaybackState::Buffering);
+    assert_eq!(
+        (
+            same_item_resolving.pq_id.as_str(),
+            same_item_resolving.pq_item_id.as_str(),
+            same_item_resolving.pq_version,
+        ),
+        ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4283);
+    let same_item_adopted = external_player_readout(&ps);
+    assert_eq!(
+        (
+            same_item_adopted.pq_id.as_str(),
+            same_item_adopted.pq_item_id.as_str(),
+            same_item_adopted.pq_version,
+        ),
+        ("4283", "28840", 1)
+    );
+    ps.request.as_mut().unwrap().adopted_play_queue = Some(4284);
+    let replaced_queue = external_player_readout(&ps);
+    assert_eq!(
+        (
+            replaced_queue.pq_id.as_str(),
+            replaced_queue.pq_item_id.as_str(),
+            replaced_queue.pq_version,
+        ),
+        ("4284", "", 0)
+    );
+    PLAY_BUSY.store(false, Ordering::SeqCst);
+
+    // 4. Internal reload_at after SessionReset emits Buffering + continuing + target time, never Stopped.
+    ps.cur_rk = "2117".into();
+    ps.pq_item_id = "28841".into();
+    ps.queue = rows;
+    ps.begin_attempt_view(RouteStartAttempt::fixture_n(4), crate::player::attempt_view::Backend::Feed);
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    ps.step_readout(crate::player::readout::ReadoutEvent::ReloadSeek {
+        target_ns: 135_000_000_000,
+    });
+    let reload_seek = external_player_readout(&ps);
+    assert_eq!(reload_seek.state, ExternalPlaybackState::Buffering);
+    assert!(reload_seek.continuing);
+    assert_eq!(reload_seek.time_ms, 135_000);
+    assert_eq!(
+        (
+            reload_seek.pq_id.as_str(),
+            reload_seek.pq_item_id.as_str(),
+            reload_seek.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+
+    // 5. Non-seek Feed launch (Stage::Loading right after SessionReset, before first pump) stays Buffering.
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    let mut loading_raw = plx_playback_contract::feed::FeedRaw::IDLE;
+    loading_raw.load.stage = Some(plx_playback_contract::feed::Stage::Loading);
+    ps.step_readout(crate::player::readout::ReadoutEvent::FactsIngested(loading_raw));
+    let reload_loading = external_player_readout(&ps);
+    assert_eq!(reload_loading.state, ExternalPlaybackState::Buffering);
+    assert!(reload_loading.continuing);
+    assert_eq!(
+        (
+            reload_loading.pq_id.as_str(),
+            reload_loading.pq_item_id.as_str(),
+            reload_loading.pq_version,
+        ),
+        ("4283", "28841", 1)
+    );
+
+    // 6. True SessionReset with no Stage::Loading and no ReloadSeek reports Stopped (not continuing).
+    ps.step_readout(crate::player::readout::ReadoutEvent::SessionReset);
+    let stopped = external_player_readout(&ps);
+    assert_eq!(stopped.state, ExternalPlaybackState::Stopped);
+    assert!(!stopped.continuing);
+
+    reset_player_control_for_test(&ps);
     plx_plex::plex::reset_servers_for_test();
 }
 
