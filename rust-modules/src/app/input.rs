@@ -387,9 +387,12 @@ pub(crate) struct MenuPlayAwait {
     offset_ns: Option<i64>,
     /// Existing server-side PlayQueue id to adopt for Companion `playMedia`.
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
     /// Stay on Home without opening Detail when a loaded item has nothing playable (Companion
     /// `playMedia`), whereas ordinary launcher `for_link` keeps the `open_detail` fallback.
     suppress_unplayable_detail: bool,
+    from_companion: bool,
+    outlasts_player: bool,
     #[cfg(feature = "devtriggers")]
     api: bool,
 }
@@ -414,8 +417,10 @@ impl MenuPlayAwait {
     fn new(sid: plx_plex::plex::ServerId, expect: String, season_index: Option<i64>, hud_ms: u32, now: u32) -> Self {
         Self {
             sid, expect, season_index, hud_ms, deadline: now.wrapping_add(12_000), phase: MenuPlayPhase::Detail,
-            open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None,
+            open: false, stay_on_miss: false, offset_ns: None, play_queue_id: None, version: None,
             suppress_unplayable_detail: false,
+            from_companion: false,
+            outlasts_player: false,
             #[cfg(feature = "devtriggers")]
             api: false,
         }
@@ -449,13 +454,40 @@ impl MenuPlayAwait {
         }
     }
 
-    #[cfg(feature = "devtriggers")]
-    pub(super) fn for_api(sid: plx_plex::plex::ServerId, rk: String, now: u32) -> Self {
-        Self { api: true, hud_ms: plx_screens::player::input::HUD_HEADLESS_MS, ..Self::for_link(sid, rk, false, now) }
+    pub(crate) fn with_version(mut self, version: Option<plx_plex::plex::MediaId>) -> Self {
+        self.version = version;
+        self
+    }
+
+    pub(crate) fn with_companion(mut self, from_companion: bool) -> Self {
+        self.from_companion = from_companion;
+        self
+    }
+
+    pub(crate) fn is_companion(&self) -> bool {
+        self.from_companion
+    }
+
+    pub(crate) fn outlasting_player(mut self) -> Self {
+        self.outlasts_player = true;
+        self
     }
 
     #[cfg(feature = "devtriggers")]
     pub(super) fn is_api(&self) -> bool { self.api }
+
+    fn waits_behind_player(&self, expired: bool) -> bool {
+        #[cfg(feature = "devtriggers")]
+        let api = self.api;
+        #[cfg(not(feature = "devtriggers"))]
+        let api = false;
+        !expired && (self.outlasts_player || api)
+    }
+
+    #[cfg(feature = "devtriggers")]
+    pub(super) fn for_api(sid: plx_plex::plex::ServerId, rk: String, now: u32) -> Self {
+        Self { api: true, hud_ms: plx_screens::player::input::HUD_HEADLESS_MS, ..Self::for_link(sid, rk, false, now) }
+    }
 
 }
 
@@ -598,6 +630,7 @@ fn collection_content_arg(mm: &plx_data::pms::PmsMovie) -> plx_screens::registry
 /// from (right beside `plx_data::stores::metadata::pump_detail()`): a landing must never depend on
 /// which screen is mounted, since the press that started the wait may have come from Home while a
 /// different page is up by the time it settles.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) unsafe fn menu_play_tick(
     ps: &mut plx_media::route::PlaybackSession,
@@ -607,9 +640,24 @@ pub(crate) unsafe fn menu_play_tick(
     menu_play_await: &mut Option<MenuPlayAwait>,
     now: u32,
 ) {
+    let mut ignored = None;
+    menu_play_tick_with(ps, pa, pages, bridge, menu_play_await, &mut ignored, now);
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) unsafe fn menu_play_tick_with(
+    ps: &mut plx_media::route::PlaybackSession,
+    pa: &mut plx_media::player::adapter::PlayerAdapter,
+    pages: &mut plx_ui::dispatch::Dispatcher<super::bridge::AppHost>,
+    bridge: &mut super::bridge::Bridge,
+    menu_play_await: &mut Option<MenuPlayAwait>,
+    companion_resolve_gen: &mut Option<u32>,
+    now: u32,
+) {
     let Some(wait) = menu_play_await.clone() else {
         return;
     };
+    let is_companion = wait.is_companion();
     let MenuPlayAwait {
         sid,
         ref expect,
@@ -621,6 +669,7 @@ pub(crate) unsafe fn menu_play_tick(
         stay_on_miss,
         offset_ns,
         play_queue_id,
+        version,
         suppress_unplayable_detail,
         ..
     } = wait;
@@ -630,8 +679,7 @@ pub(crate) unsafe fn menu_play_tick(
     if super::bridge::player(pages).is_some() {
         // An explicit replacement has asked the shared exit to pop the old player.
         // Its navigation commit may still be pending on this frame.
-        #[cfg(feature = "devtriggers")]
-        if wait.is_api() && !expired {
+        if wait.waits_behind_player(expired) {
             return;
         }
         if let Some(cleared) = menu_play_await.take() {
@@ -681,7 +729,9 @@ pub(crate) unsafe fn menu_play_tick(
             return;
         }
         *menu_play_await = None;
-        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+        play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
+        *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
+            .then(plx_media::route::resolve_gen);
         return;
     }
     let landed = bridge.metadata_view().current()
@@ -745,7 +795,9 @@ pub(crate) unsafe fn menu_play_tick(
         return;
     }
     *menu_play_await = None;
-    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id);
+    play_loaded_hero(ps, pa, pages, bridge, sid, expect, hud_ms, suppress_unplayable_detail, offset_ns, play_queue_id, version);
+    *companion_resolve_gen = (is_companion && plx_media::route::play_pending())
+        .then(plx_media::route::resolve_gen);
 }
 
 /// **The play door of a [`MenuPlayAwait`]:** the landing may play only through the one door every
@@ -792,12 +844,14 @@ unsafe fn play_loaded_hero(
     suppress_unplayable_detail: bool,
     offset_ns: Option<i64>,
     play_queue_id: Option<i64>,
+    version: Option<plx_plex::plex::MediaId>,
 ) {
     if let Some(resume_ns) = super::playback::request_loaded_hero_with(
         ps,
         bridge.metadata_mut(),
         play_queue_id,
         offset_ns,
+        version,
     ) {
         start_playback(ps, pa, resume_ns, Origin::Here, hud_ms, None, pages, bridge);
     } else if suppress_unplayable_detail || plx_plex::plex::is_ephemeral_server(sid) {
@@ -1083,6 +1137,24 @@ mod external_launch_await_tests {
 
         bridge.metadata_mut().run(MetadataCmd::Clear);
         plx_plex::plex::reset_servers_for_test();
+    }
+
+    #[test]
+    fn with_companion_tracks_companion_provenance() {
+        let plain = MenuPlayAwait::for_external_launch(
+            plx_plex::plex::ServerId::UNSET,
+            "10".into(),
+            false,
+            None,
+            None,
+            false,
+            0,
+        );
+        assert!(!plain.is_companion());
+
+        let comp = plain.with_companion(true);
+        assert!(comp.is_companion());
+        assert!(!comp.with_companion(false).is_companion());
     }
 }
 
@@ -1386,6 +1458,10 @@ pub(super) unsafe fn apply_item_action<R: super::playback::PlaybackResources>(
 #[cfg(test)]
 #[path = "menu_play_season_tests.rs"]
 mod menu_play_season_tests;
+
+#[cfg(test)]
+#[path = "menu_play_wait_tests.rs"]
+mod menu_play_wait_tests;
 
 #[cfg(all(test, feature = "sim"))]
 #[path = "item_menu_player_return_tests.rs"]

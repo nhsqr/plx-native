@@ -576,6 +576,8 @@ pub struct PlaybackSession {
     pq_id: String,
     pq_item_id: String,
     pq_version: i64,
+    /// Target queue identity while a queue-item switch (`skipTo`, Next/Prev, Up Next) resolves.
+    pending_queue: Option<super::queue_navigation::PendingQueueIdentity>,
     /// The item's OWN codecs, as the file has them — captured once per playback and never
     /// overwritten by `apply_decision_codecs`, which replaces `stream_*` with the transcode OUTPUT.
     ///
@@ -1172,6 +1174,87 @@ mod backend_offer_session_tests {
         for pick in &picks {
             assert_eq!(viewer_reconfigure_refusal(&session, pick), None, "{pick:?}");
         }
+    }
+
+    #[test]
+    fn source_tracks_viewer_reconfigure_accepts_subtitle_off_and_forced_only_to_off() {
+        let mut session = PlaybackSession::IDLE;
+        let _g = test_support::fresh_registry(&mut session);
+        session.install_backends(plx_playback_contract::BackendSet::BOTH);
+        let request = PlaybackRequest {
+            sid: ServerId::UNSET, rk: "42".into(), part: "/library/parts/7".into(),
+            vcodec: "h264".into(), acodec: "ac3".into(), title: "Film".into(),
+            ctx: String::new(), preview: false, live: None, version: None, show_rk: String::new(),
+            adopted_play_queue: None,
+        };
+        let stream = |id: i64| plx_data::metadata::Stream { id, ..Default::default() };
+        let mut meta = plx_data::stores::metadata::MetadataStore::default();
+        let install_playing = |meta: &mut plx_data::stores::metadata::MetadataStore| {
+            assert!(meta.run(plx_data::stores::metadata::MetadataCmd::InstallPlaying(Some(
+                plx_data::metadata::PlayingItem {
+                    audio: vec![stream(71), stream(72)], subs: vec![stream(81)],
+                    ..plx_data::metadata::PlayingItem::with_subs(Vec::new())
+                }))));
+        };
+
+        // 1. subtitle_sid == 0 transitions to SubMode::Off with updated audio track.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 81,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Track;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 72, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 72, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 2. ForcedOnly with source.subtitle_sid == 0 transitions to SubMode::Off even when audio_sid is unchanged.
+        install_playing(&mut meta);
+        session.request = Some(request.clone());
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::ForcedOnly;
+        assert!(request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
+        assert_eq!(session.sub_mode, SubMode::Off);
+        assert_eq!(session.carried_selection, Some(HeldSelection { part_id: 7, audio_sid: 71, sub_sid: 0 }));
+        assert!(wait_resolve_workers_for_test(std::time::Duration::from_secs(15)));
+        let _ = pump_play(&mut session, &mut meta);
+
+        // 3. Same (audio_sid, subtitle_sid=0, SubMode::Off) is a no-op.
+        install_playing(&mut meta);
+        session.request = Some(request);
+        session.begin_attempt_view(RouteStartAttempt::fixture(), crate::player::attempt_view::Backend::Uri);
+        session.bind_source_selection(SourceSelection {
+            server: ServerId::UNSET, part_id: 7, audio_sid: 71, subtitle_sid: 0,
+            audio_contract: plx_plex::plex::AudioEnhancements::NONE,
+        });
+        session.sub_mode = SubMode::Off;
+        assert!(!request_viewer_reconfigure(
+            &mut session,
+            &mut meta,
+            ViewerReconfigure::SourceTracks { audio_sid: 71, subtitle_sid: 0 },
+            Some(42_000_000_000),
+            Some(false),
+        ));
     }
 
     /// **A Quality rung no composed backend can carry is refused, not applied to a title nothing can convert.** A rung is
@@ -2078,6 +2161,7 @@ impl PlaybackSession {
         pq_id: String::new(),
         pq_item_id: String::new(),
         pq_version: 0,
+        pending_queue: None,
         src_vcodec: String::new(),
         src_acodec: String::new(),
         src_fps: 0.0,
@@ -2203,6 +2287,7 @@ impl PlaybackSession {
             pq_id,
             pq_item_id,
             pq_version,
+            pending_queue,
             src_vcodec,
             src_acodec,
             src_fps,
@@ -2305,6 +2390,7 @@ impl PlaybackSession {
             pq_id: pq_id.clone(),
             pq_item_id: pq_item_id.clone(),
             pq_version: *pq_version,
+            pending_queue: pending_queue.clone(),
             src_vcodec: src_vcodec.clone(),
             src_acodec: src_acodec.clone(),
             src_fps: *src_fps,
@@ -7833,6 +7919,10 @@ pub fn seed_queue_for_test(ps: &mut PlaybackSession, cur_rk: &str, rows: Vec<plx
     ps.queue = rows;
     ps.up_next = up_next.map(std::sync::Arc::new);
 }
+#[cfg(any(test, feature = "test-support"))]
+pub fn seed_kind_for_test(ps: &mut PlaybackSession, kind: &str) {
+    ps.cur_kind = kind.to_owned();
+}
 /// Test-only: record the request a Try again repeats ([`retry_rk`]) without a plan having landed, as a play that is
 /// asked for and fails before `apply_plan` leaves the session. Does not touch `cur_rk`.
 #[cfg(any(test, feature = "test-support"))]
@@ -7892,15 +7982,16 @@ pub fn pq_version(ps: &PlaybackSession) -> i64 {
 }
 
 /// Apply an off-frame `GET /playQueues/{id}` refresh to the live session without perturbing active
-/// playback. Requires `expected_pq_id` to match `ps.pq_id` and the currently playing row to appear
-/// in `rows`.
+/// playback. Requires `expected_sid` to match `ps.cur_sid`, `expected_pq_id` to match `ps.pq_id`,
+/// and the currently playing row to appear in `rows`.
 pub fn apply_refreshed_queue(
     ps: &mut PlaybackSession,
+    expected_sid: ServerId,
     expected_pq_id: &str,
     version: i64,
     rows: Vec<plx_plex::plex::QueueRow>,
 ) -> bool {
-    if expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
+    if ps.cur_sid != expected_sid || expected_pq_id.is_empty() || ps.pq_id != expected_pq_id {
         return false;
     }
     if ps.pq_version > 0 && (version <= 0 || version < ps.pq_version) {
@@ -8040,6 +8131,33 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                 } else {
                     format!("/library/metadata/{rk}")
                 };
+                let same_item = (ps.cur_sid, ps.cur_rk.as_str()) == (req.sid, req.rk.as_str());
+                let adopted_matches_current = req
+                    .adopted_play_queue
+                    .filter(|&id| id > 0)
+                    .is_none_or(|id| ps.pq_id.parse::<i64>().ok() == Some(id));
+                let (pq_id, pq_item_id, pq_version, has_prev, has_next) =
+                    if let Some(pq) = ps.pending_queue.as_ref() {
+                        (
+                            pq.id.clone(),
+                            pq.item_id.clone(),
+                            pq.version,
+                            pq.has_prev,
+                            pq.has_next,
+                        )
+                    } else if same_item && !ps.pq_id.is_empty() && adopted_matches_current {
+                        (
+                            ps.pq_id.clone(),
+                            ps.pq_item_id.clone(),
+                            ps.pq_version,
+                            false,
+                            false,
+                        )
+                    } else if let Some(id) = req.adopted_play_queue.filter(|&id| id > 0) {
+                        (id.to_string(), String::new(), 0, false, false)
+                    } else {
+                        (String::new(), String::new(), 0, false, false)
+                    };
                 return ExternalPlayerReadout {
                     state,
                     continuing: true,
@@ -8050,17 +8168,13 @@ pub fn external_player_readout(ps: &PlaybackSession) -> ExternalPlayerReadout {
                     time_ms: ps.requested_resume_ns.max(0) / 1_000_000,
                     duration_ms: 0,
                     first_frame_shown: false,
-                    pq_id: req
-                        .adopted_play_queue
-                        .filter(|&id| id > 0)
-                        .map(|id| id.to_string())
-                        .unwrap_or_default(),
-                    pq_item_id: String::new(),
-                    pq_version: 0,
+                    pq_id,
+                    pq_item_id,
+                    pq_version,
                     audio_stream_id: 0,
                     subtitle_stream_id: 0,
-                    has_prev: false,
-                    has_next: false,
+                    has_prev,
+                    has_next,
                     live: req.live.is_some(),
                     rate_permille: 1000,
                 };
@@ -11639,6 +11753,18 @@ pub fn play_pending() -> bool {
     PLAY_BUSY.load(Ordering::SeqCst)
 }
 
+/// Current resolve generation counter; bumped on every new resolve and [`cancel_play`].
+pub fn resolve_gen() -> u32 {
+    PLAY_GEN.load(Ordering::SeqCst)
+}
+
+/// True only while a resolve is still in flight before any playback URL or physical attempt has
+/// begun. Cancelling an unstarted resolve in this window will not disturb a playing or buffering
+/// title.
+pub fn is_resolving_unstarted(ps: &PlaybackSession) -> bool {
+    play_pending() && !has_url(ps) && ps.attempt_view().attempt().is_none()
+}
+
 /// This session is a hero preview. The route backstop must not steal it onto the player.
 pub fn is_preview(ps: &PlaybackSession) -> bool {
     ps.preview
@@ -12110,17 +12236,20 @@ pub fn request_viewer_reconfigure(ps: &mut PlaybackSession,
         }
         ViewerReconfigure::SourceTracks { audio_sid, subtitle_sid } => {
             let Some(source) = ps.source_selection else { return false };
+            let target_sub_mode = if *subtitle_sid == 0 { SubMode::Off } else { SubMode::Track };
             if ps.attempt_view().backend() != Some(crate::player::attempt_view::Backend::Uri)
-                || *audio_sid <= 0 || *subtitle_sid <= 0
-                || (*audio_sid == source.audio_sid && *subtitle_sid == source.subtitle_sid)
+                || *audio_sid <= 0 || *subtitle_sid < 0
+                || (*audio_sid == source.audio_sid
+                    && *subtitle_sid == source.subtitle_sid
+                    && target_sub_mode == ps.sub_mode)
                 || !meta.view().playing().is_some_and(|item|
                     item.audio.iter().any(|track| track.id == *audio_sid)
-                    && item.subs.iter().any(|track| track.id == *subtitle_sid)) {
+                    && (*subtitle_sid == 0 || item.subs.iter().any(|track| track.id == *subtitle_sid))) {
                 return false;
             }
             retry.selection = Some(HeldSelection {
                 part_id: source.part_id, audio_sid: *audio_sid, sub_sid: *subtitle_sid });
-            retry.sub_mode = SubMode::Track;
+            retry.sub_mode = target_sub_mode;
         }
     }
     retry.candidate_purpose = CandidatePurpose::NewCandidate;
@@ -12253,6 +12382,9 @@ fn request_play_with_queue(
         // same reason and because a fresh `Vec` also hands their strings back to the allocator.
         s.up_next = None;
         s.queue = Vec::new();
+        s.pending_queue = queue
+            .as_ref()
+            .map(super::queue_navigation::QueueContinuation::pending_identity);
         // …and the PREVIOUS item's refusal, for the same reason and one more: `player::state()`
         // derives `Error` from it, so a verdict left standing would put the failure read-out over
         // the item now being resolved. `play_pending()` outranks it for this frame either way, but
@@ -13312,6 +13444,7 @@ fn apply_plan(ps: &mut PlaybackSession, meta: &mut plx_data::stores::metadata::M
             pq_id: plan.pq_id,
             pq_item_id: plan.pq_item_id,
             pq_version: plan.pq_version,
+            pending_queue: None,
             src_vcodec,
             src_acodec,
             src_fps,
@@ -16248,3 +16381,74 @@ mod refused_start_tests;
 #[cfg(test)]
 #[path = "decision_write_back_tests.rs"]
 mod write_back_tests;
+
+#[cfg(test)]
+mod companion_coderabbit_tests {
+    use super::*;
+
+    #[test]
+    fn apply_refreshed_queue_refuses_when_server_mismatches_even_if_pq_version_and_item_match() {
+        let mut ps = PlaybackSession::IDLE;
+        let sid_a = ServerId::from_raw(1);
+        let sid_b = ServerId::from_raw(2);
+        ps.cur_sid = sid_a;
+        ps.cur_rk = "102".into();
+        ps.pq_id = "88".into();
+        ps.pq_item_id = "7002".into();
+        ps.pq_version = 1;
+        let initial = vec![plx_plex::plex::QueueRow {
+            item_id: 7002,
+            sid: sid_a,
+            rk: "102".into(),
+            kind: "episode".into(),
+            ..Default::default()
+        }];
+        ps.queue = initial.clone();
+
+        let incoming = vec![
+            plx_plex::plex::QueueRow {
+                item_id: 7002,
+                sid: sid_b,
+                rk: "102".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+            plx_plex::plex::QueueRow {
+                item_id: 7003,
+                sid: sid_b,
+                rk: "103".into(),
+                kind: "episode".into(),
+                ..Default::default()
+            },
+        ];
+
+        assert!(!apply_refreshed_queue(&mut ps, sid_b, "88", 4, incoming));
+        assert_eq!(ps.pq_version, 1);
+        assert_eq!(ps.queue.len(), 1);
+        assert!(up_next(&ps).is_none());
+    }
+
+    #[test]
+    fn is_resolving_unstarted_false_when_url_or_active_attempt_present() {
+        let _serial = plx_base::testlock::serial();
+        PLAY_BUSY.store(true, Ordering::SeqCst);
+
+        let mut ps = PlaybackSession::IDLE;
+        assert!(is_resolving_unstarted(&ps));
+
+        ps.url = "https://example.invalid/start.m3u8".into();
+        assert!(!is_resolving_unstarted(&ps));
+
+        ps.url.clear();
+        ps.begin_attempt_view(
+            RouteStartAttempt::fixture(),
+            crate::player::attempt_view::Backend::Uri,
+        );
+        assert!(!is_resolving_unstarted(&ps));
+
+        PLAY_BUSY.store(false, Ordering::SeqCst);
+        let before = resolve_gen();
+        cancel_play(&mut ps);
+        assert!(resolve_gen() > before);
+    }
+}

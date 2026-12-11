@@ -60,7 +60,7 @@ use super::probe::Location;
 mod playback_options;
 pub use playback_options::{DetailAutoplay, DolbyVisionMode, InstantDpadSeeking, MarkerSkipMode, RemoteControl, UriEngine};
 
-pub use prefs::{IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, put_own, stored_marker_grants, stored_server_catalog, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref,
+pub use prefs::{IntroSkipPref, CreditsSkipPref, DetailAutoplayPref, DolbyVisionModePref, InstantDpadSeekingPref, RemoteControlPref, UriEnginePref, HoldHintTaughtPref, effective, effective_hud, normalize_server_catalog, own_prefs, persist_profile_grants, persist_profile_hud, persist_profile_pref, persist_profile_server_catalog, persist_profile_watch_party_notice, put_own, stored_marker_grants, stored_server_catalog, stored_watch_party_notice, stored_effective, stored_effective_hud, tenure, CachedSection, CachedServerCatalog, HudSelectionPref, AudioEnhancementsPref,
     DeckPressPref, DirectPlayModePref, HdrOverlayBrightnessPref, NextEpisodeModePref, Preferences, ProfilePrefs, ProfilePrefsPref,
     ProfilePrefsRecord, ProfileSetting, ProfileWrite, QualityPref, Row, Setting, SkipIntervalPref,
     SubtitlePositionPref, SubtitleSizePref, SubtitleTonePref, TrailerAutoplayPref, HudEndTimePref, UiResolutionPref, UnderPostersPref};
@@ -2533,8 +2533,10 @@ pub struct UserRef {
     pub thumb: String,
     /// Per-(profile, server) PMS credential. Never send this to plex.tv.
     pub token: String,
-    /// The switched profile's plex.tv credential. Old, damaged, or empty values simply disable
-    /// optional account-service reads until the next successful online switch.
+    /// The switched profile's plex.tv credential. Old, damaged, or empty values disable optional
+    /// account-service reads and — for a selected admin seat, which never falls back to
+    /// [`Session::account_token`] — downgrade background server-roster refreshes to reachability
+    /// probes only until the next successful online switch.
     #[serde(default, deserialize_with = "de_soft_nonempty_string", skip_serializing_if = "Option::is_none")]
     pub plex_tv_token: Option<String>,
     #[serde(flatten, default, skip_serializing_if = "OpaqueExtensions::is_empty")]
@@ -2913,20 +2915,20 @@ impl Session {
         }
     }
 
-    /// **Is the profile currently watching the one [`Session::account_token`] belongs to?**
+    /// **Does the currently watching profile have the Plex Home `admin` role (or was no Home
+    /// profile ever selected)?**
     ///
-    /// That token is the account OWNER's (the Plex Home admin's). It is written once, by the QR
-    /// sign-in, and a profile switch never replaces it. The switched user's plex.tv credential is
-    /// retained separately on [`UserRef::plex_tv_token`]. Anything asked of plex.tv with the
-    /// session account token is answered ABOUT THE OWNER: every `accessToken` that comes back is the owner's
-    /// per-(user, server) grant, and a restricted profile's answer would have been a shorter list.
-    /// A caller that installs those tokens while somebody else is watching has swapped identities
-    /// under them, which is why this exists as a gate rather than as a display fact.
+    /// This checks Home admin status only; it does **not** prove [`Session::account_token`]
+    /// belongs to the seated profile. `account_token` belongs to whichever plex.tv account signed
+    /// in — which may be a non-managed Plex Home member who later switched to the admin tile —
+    /// and a profile switch never replaces it. Callers choosing a plex.tv credential for a
+    /// selected seat therefore read [`UserRef::plex_tv_token`] (`auth::roster_refresh_credential`)
+    /// rather than treating this predicate as proof of account-holder identity.
     ///
-    /// `true` for the owner with or without Plex Home; `false` for a managed profile — **and false
-    /// when the roster cannot say.** "We cannot prove this is the owner" and "this is the owner"
-    /// must not be one value on a question whose wrong answer is another identity's credentials:
-    /// `home_users` is empty for "never fetched" as well as for "no Plex Home"
+    /// `true` for an unselected single-user session or a seated admin; `false` for a non-admin
+    /// profile — **and false when the roster cannot say.** "We cannot prove this is an admin" and
+    /// "this is an admin" must not be one value on a question whose wrong answer opens admin-only
+    /// mutations: `home_users` is empty for "never fetched" as well as for "no Plex Home"
     /// (see [`Session::account`]), so the two are only told apart by a uuid actually being set.
     pub fn active_profile_is_admin(&self) -> bool {
         if self.user.uuid.is_empty() {
@@ -7036,5 +7038,195 @@ mod screen_input_revision_tests {
         drop(cache);
         assert_eq!(result.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), expected);
         reader.join().unwrap();
+    }
+}
+
+/// Extract the Cloud PubSub credentials `(user_id, client_id, plex_tv_token)` purely from a
+/// [`Session`] snapshot (zero global reads).
+pub fn companion_pubsub_credentials(session: &Session) -> Option<(i64, String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let (user_id, token) = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (session.user.id, token)
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        let token = if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        };
+        (admin_row.id, token)
+    };
+    Some((user_id, session.client_id.clone(), token.to_owned()))
+}
+
+/// Extract `(client_id, plex_tv_token)` for `POST https://plex.tv/devices/{clientId}`
+/// registration purely from a [`Session`] snapshot (zero global reads).
+///
+/// Uses the same seated-user / admin-only token selection discipline as
+/// [`companion_pubsub_credentials`], never falling back to `account_token` for non-admin
+/// managed profiles.
+pub fn companion_device_registration_credentials(session: &Session) -> Option<(String, String)> {
+    if session.client_id.is_empty() {
+        return None;
+    }
+    let user_token = session
+        .user
+        .plex_tv_token
+        .as_deref()
+        .filter(|t| !t.is_empty());
+    let admin = session.active_profile_is_admin();
+    let token = if !session.user.uuid.is_empty() {
+        if session.user.id <= 0 {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if admin && !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    } else {
+        if !admin {
+            return None;
+        }
+        let mut admins = session.home_users.iter().filter(|u| u.admin && u.id > 0);
+        let _admin_row = admins.next()?;
+        if admins.next().is_some() {
+            return None;
+        }
+        if let Some(tok) = user_token {
+            tok
+        } else if !session.account_token.is_empty() {
+            session.account_token.as_str()
+        } else {
+            return None;
+        }
+    };
+    Some((session.client_id.clone(), token.to_owned()))
+}
+
+#[cfg(test)]
+mod companion_pubsub_credentials_tests {
+    use super::*;
+
+    fn home_user(id: i64, uuid: &str, admin: bool) -> HomeUserRef {
+        HomeUserRef {
+            id,
+            uuid: uuid.to_owned(),
+            title: uuid.to_owned(),
+            thumb: String::new(),
+            protected: false,
+            admin,
+            extensions: OpaqueExtensions::default(),
+        }
+    }
+
+    #[test]
+    fn seated_admin_uses_user_token_or_account_token_and_non_admin_never_falls_back() {
+        let mut s = Session::default();
+        s.client_id = "cid-1".into();
+        s.account_token = "acct-admin".into();
+        s.home_users = vec![
+            home_user(10, "admin-uuid", true),
+            home_user(20, "kid-uuid", false),
+        ];
+
+        // Seated admin without user.plex_tv_token falls back to account_token.
+        s.user.id = 10;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((10, "cid-1".into(), "acct-admin".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "acct-admin".into()))
+        );
+
+        // Seated non-admin with user.plex_tv_token uses its own token.
+        s.user.id = 20;
+        s.user.uuid = "kid-uuid".into();
+        s.user.plex_tv_token = Some("kid-tv-tok".into());
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((20, "cid-1".into(), "kid-tv-tok".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-1".into(), "kid-tv-tok".into()))
+        );
+
+        // Seated non-admin without user.plex_tv_token must NEVER fall back to account_token.
+        s.user.plex_tv_token = None;
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Seated user with uuid set and id == 0 must NEVER fall through to Case B admin row!
+        s.user.id = 0;
+        s.user.uuid = "admin-uuid".into();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+    }
+
+    #[test]
+    fn unswitched_boot_selects_unique_positive_admin_and_rejects_ambiguous_or_dev_token() {
+        let mut s = Session::default();
+        s.client_id = "cid-2".into();
+        s.account_token = "acct-owner".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true), home_user(43, "guest-uuid", false)];
+        assert_eq!(
+            companion_pubsub_credentials(&s),
+            Some((42, "cid-2".into(), "acct-owner".into()))
+        );
+        assert_eq!(
+            companion_device_registration_credentials(&s),
+            Some(("cid-2".into(), "acct-owner".into()))
+        );
+
+        // Ambiguous multiple admin rows -> None
+        s.home_users.push(home_user(44, "admin-2", true));
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Dev-token boot (no home_users / no account_token) -> None
+        s.home_users.clear();
+        s.account_token.clear();
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
+
+        // Missing client_id -> None
+        s.client_id.clear();
+        s.account_token = "acct".into();
+        s.home_users = vec![home_user(42, "admin-uuid", true)];
+        assert_eq!(companion_pubsub_credentials(&s), None);
+        assert_eq!(companion_device_registration_credentials(&s), None);
     }
 }
