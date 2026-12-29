@@ -36,7 +36,7 @@ use std::ffi::CString;
 use std::mem::MaybeUninit;
 use std::os::raw::{c_char, c_int, c_long, c_uint, c_void};
 use std::ptr;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 /// `Origin`, `Scheme`, `ResolvePin`, `url_host`: the address types the transport reads, which the
@@ -104,6 +104,9 @@ plx_base::dynlib! {
     fn curl_easy_setopt_long = "curl_easy_setopt"(handle: *mut CURL, option: c_int, ..., v: c_long) -> c_int;
     fn curl_easy_getinfo_long = "curl_easy_getinfo"(handle: *mut CURL, info: c_int, ..., out: *mut c_long) -> c_int;
     fn curl_easy_getinfo_ptr = "curl_easy_getinfo"(handle: *mut CURL, info: c_int, ..., out: *mut *const c_void) -> c_int;
+    // Double-typed CURLINFO_* (TIME and SIZE_* on libcurl 7.40, which has no *_T variants).
+    // Same C symbol as the two wrappers above; the ellipsis stays where curl.h puts it.
+    fn curl_easy_getinfo_double = "curl_easy_getinfo"(handle: *mut CURL, info: c_int, ..., out: *mut f64) -> c_int;
 }}
 
 // curl.h option ids (CURLOPTTYPE_LONG=0, OBJECTPOINT=10000, FUNCTIONPOINT=20000).
@@ -218,6 +221,23 @@ const CURLINFO_SSL_VERIFYRESULT: c_int = 0x20_000D;
 /// the host name, so a host-mismatch failure leaves it filled. The `rc == 0` guard where
 /// [`peer_leaf_pin`] is called is what keeps such a chain from becoming a pin; do not remove it.
 const CURLINFO_CERTINFO: c_int = 0x40_0000 + 34;
+// curl.h info ids used only by the rc=28 diagnostic (double TIME/SIZE on libcurl 7.40).
+const CURLINFO_STRING: c_int = 0x10_0000;
+const CURLINFO_DOUBLE: c_int = 0x30_0000;
+const CURLINFO_TOTAL_TIME: c_int = CURLINFO_DOUBLE + 3;
+const CURLINFO_NAMELOOKUP_TIME: c_int = CURLINFO_DOUBLE + 4;
+const CURLINFO_CONNECT_TIME: c_int = CURLINFO_DOUBLE + 5;
+const CURLINFO_PRETRANSFER_TIME: c_int = CURLINFO_DOUBLE + 6;
+const CURLINFO_SIZE_UPLOAD: c_int = CURLINFO_DOUBLE + 7;
+const CURLINFO_SIZE_DOWNLOAD: c_int = CURLINFO_DOUBLE + 8;
+const CURLINFO_STARTTRANSFER_TIME: c_int = CURLINFO_DOUBLE + 17;
+/// TLS handshake complete; libcurl 7.19.0+. Seconds from the start, same as the other TIME infos.
+const CURLINFO_APPCONNECT_TIME: c_int = CURLINFO_DOUBLE + 33;
+/// Dotted IP of the last connection; libcurl 7.19.0+.
+const CURLINFO_PRIMARY_IP: c_int = CURLINFO_STRING + 32;
+/// Local port of the last connection; libcurl 7.21.0+.
+const CURLINFO_LOCAL_PORT: c_int = 0x20_0000 + 42;
+const CURLINFO_REQUEST_SIZE: c_int = 0x20_0000 + 12;
 const CURL_GLOBAL_ALL: c_long = 3;
 const CURLVERSION_FIRST: c_int = 0;
 const CURL_VERSION_ASYNCHDNS: c_int = 1 << 7;
@@ -2583,6 +2603,160 @@ fn acquire_fallback_serial(
     }
 }
 
+/// Process-lifetime request ids for the rc=28 diagnostic. Minted per `curl_easy_perform`.
+static DIAG_REQ: AtomicU64 = AtomicU64::new(1);
+static DIAG_MONO: OnceLock<std::time::Instant> = OnceLock::new();
+
+fn diag_next_req() -> u64 {
+    DIAG_REQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn diag_mono_ms() -> u128 {
+    DIAG_MONO
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_millis()
+}
+
+/// Path (query stripped), host and port for a diagnostic line. The query is dropped entirely
+/// because it carries `X-Plex-Token`. Default ports are the scheme's (443/80), not the PMS
+/// origin default of 32400, so a plex.tv URL with no port is not logged as `:32400`.
+fn diag_url_parts(url: &str) -> (&str, &str, i32) {
+    let https = url
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let (auth, path_q) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/"),
+    };
+    let path = path_q.split(['?', '#']).next().unwrap_or("/");
+    let path = if path.is_empty() { "/" } else { path };
+    let (host, port_txt) = match auth.strip_prefix('[').and_then(|r| r.split_once(']')) {
+        Some((h, after)) => (h, after.strip_prefix(':')),
+        None => match auth.split_once(':') {
+            Some((h, p)) => (h, Some(p)),
+            None => (auth, None),
+        },
+    };
+    let port = port_txt
+        .and_then(|p| p.parse::<i32>().ok())
+        .filter(|p| (1..=65535).contains(p))
+        .unwrap_or(if https { 443 } else { 80 });
+    (path, host, port)
+}
+
+fn diag_is_hubs_path(path: &str) -> bool {
+    path == "/hubs" || path.starts_with("/hubs/")
+}
+
+fn diag_log_hubs_start(req_id: u64, verb: &str, url: &str) {
+    let (path, _, _) = diag_url_parts(url);
+    if diag_is_hubs_path(path) {
+        plx_base::eventlog::log(&format!(
+            "net: start req={req_id} {verb} {path} t={}",
+            diag_mono_ms()
+        ));
+    }
+}
+
+fn diag_ms(secs: f64) -> i64 {
+    if secs.is_finite() && secs > 0.0 {
+        (secs * 1000.0).round() as i64
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `easy` is a live handle that has finished `curl_easy_perform` and has not been cleaned up.
+unsafe fn diag_info_double(easy: *mut CURL, info: c_int) -> f64 {
+    let mut v = 0.0f64;
+    if curl_easy_getinfo_double(easy, info, &mut v) == 0 {
+        v
+    } else {
+        0.0
+    }
+}
+
+/// # Safety
+/// `easy` is a live handle that has finished `curl_easy_perform` and has not been cleaned up.
+unsafe fn diag_info_long(easy: *mut CURL, info: c_int) -> c_long {
+    let mut v: c_long = 0;
+    if curl_easy_getinfo_long(easy, info, &mut v) == 0 {
+        v
+    } else {
+        0
+    }
+}
+
+/// # Safety
+/// `easy` is a live handle; the returned C string belongs to libcurl until cleanup, so this
+/// copies it.
+unsafe fn diag_primary_ip(easy: *mut CURL) -> String {
+    let mut p: *const c_void = ptr::null();
+    if curl_easy_getinfo_ptr(easy, CURLINFO_PRIMARY_IP, &mut p) != 0 || p.is_null() {
+        return "-".into();
+    }
+    let s = std::ffi::CStr::from_ptr(p as *const c_char).to_string_lossy();
+    if s.is_empty() {
+        "-".into()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// One line naming which request stalled and in which curl phase. Query strings are never
+/// included. Called for every easy transfer that failed with a curl error or took > 5 s.
+fn diag_log_slow_or_fail(
+    easy: *mut CURL,
+    rc: c_int,
+    req_id: u64,
+    verb: &str,
+    url: &str,
+    wall: std::time::Duration,
+) {
+    // SAFETY: caller holds the live easy handle after perform.
+    let total_s = unsafe { diag_info_double(easy, CURLINFO_TOTAL_TIME) };
+    let total_ms = {
+        let from_curl = diag_ms(total_s);
+        if from_curl > 0 {
+            from_curl
+        } else {
+            wall.as_millis() as i64
+        }
+    };
+    if rc == 0 && wall.as_millis() <= 5000 && total_ms <= 5000 {
+        return;
+    }
+    let (path, host, port) = diag_url_parts(url);
+    // SAFETY: same live handle.
+    let (dns, conn, tls, pre, ttfb, rx, tx, lport, http, ip) = unsafe {
+        let upload = diag_info_double(easy, CURLINFO_SIZE_UPLOAD);
+        let request_size = diag_info_long(easy, CURLINFO_REQUEST_SIZE);
+        let tx = if upload > 0.0 {
+            upload.round() as i64
+        } else {
+            request_size as i64
+        };
+        (
+            diag_ms(diag_info_double(easy, CURLINFO_NAMELOOKUP_TIME)),
+            diag_ms(diag_info_double(easy, CURLINFO_CONNECT_TIME)),
+            diag_ms(diag_info_double(easy, CURLINFO_APPCONNECT_TIME)),
+            diag_ms(diag_info_double(easy, CURLINFO_PRETRANSFER_TIME)),
+            diag_ms(diag_info_double(easy, CURLINFO_STARTTRANSFER_TIME)),
+            diag_info_double(easy, CURLINFO_SIZE_DOWNLOAD).round() as i64,
+            tx,
+            diag_info_long(easy, CURLINFO_LOCAL_PORT),
+            diag_info_long(easy, CURLINFO_RESPONSE_CODE),
+            diag_primary_ip(easy),
+        )
+    };
+    plx_base::eventlog::log(&format!(
+        "net: slow/fail rc={rc} req={req_id} {verb} {path} host={host}:{port} lport={lport} ip={ip} dns={dns} conn={conn} tls={tls} pre={pre} ttfb={ttfb} total={total_ms} rx={rx} tx={tx} http={http}"
+    ));
+}
+
 #[allow(clippy::too_many_arguments)]
 #[track_caller]
 fn request_tls_sink_guarded(
@@ -2945,7 +3119,11 @@ fn request_tls_sink_guarded(
                 });
             }
             *perform_entered = true;
+            let req_id = diag_next_req();
+            diag_log_hubs_start(req_id, verb, url);
+            let perform_started = std::time::Instant::now();
             let mut rc = curl_easy_perform(easy.0);
+            let perform_wall = perform_started.elapsed();
             #[cfg(test)]
             {
                 let hook = POST_PERFORM_HOOK.with(|slot| slot.borrow_mut().take());
@@ -3001,6 +3179,10 @@ fn request_tls_sink_guarded(
                 }.to_owned())
             });
             let peer_pin = if read_peer_pin && rc == 0 { peer_leaf_pin(easy.0) } else { None };
+            // Read timings off the live handle: Easy's Drop cleans it up at the end of this
+            // closure. Logged only for a curl error or a transfer slower than 5 s; the existing
+            // `net: curl rc=` line is unchanged and still written by the caller.
+            diag_log_slow_or_fail(easy.0, rc, req_id, verb, url, perform_wall);
             Ok(Some(Attempt { rc, info_rc, code, sink, verify, why, peer_pin }))
         }
     };
@@ -6426,5 +6608,36 @@ mod platform_names_tests {
         assert_eq!(super::curl::candidates(), stated);
         assert_eq!(crate::range_io::curlmulti::candidates(), stated);
         assert_eq!(super::connect_only::raw::candidates(), stated);
+    }
+}
+
+#[cfg(test)]
+mod diag_url_tests {
+    use super::{diag_is_hubs_path, diag_url_parts};
+
+    #[test]
+    fn diagnostic_url_parts_strip_the_query_and_keep_hubs_paths() {
+        let (path, host, port) = diag_url_parts(
+            "https://192-168-1-10.hash.plex.direct:32400/hubs?X-Plex-Token=secret-token&x=1",
+        );
+        assert_eq!(path, "/hubs");
+        assert_eq!(host, "192-168-1-10.hash.plex.direct");
+        assert_eq!(port, 32400);
+        assert!(diag_is_hubs_path(path));
+        assert!(!path.contains("secret-token"));
+        assert!(!path.contains('?'));
+
+        let (path, host, port) = diag_url_parts("https://plex.tv/api/v2/pins?X-Plex-Token=abc");
+        assert_eq!(path, "/api/v2/pins");
+        assert_eq!(host, "plex.tv");
+        assert_eq!(port, 443);
+        assert!(!diag_is_hubs_path(path));
+
+        let (path, host, port) =
+            diag_url_parts("https://[2001:db8::1]:32400/hubs/continueWatching?X-Plex-Token=tok");
+        assert_eq!(path, "/hubs/continueWatching");
+        assert_eq!(host, "2001:db8::1");
+        assert_eq!(port, 32400);
+        assert!(diag_is_hubs_path(path));
     }
 }

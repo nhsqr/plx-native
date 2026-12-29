@@ -3608,6 +3608,14 @@ impl HubRequest {
     /// The request's IO body: read the server through `client`, which is the registry's object for
     /// [`HubRequest::server`]'s key. `None` is a failed read, never "the server returned nothing".
     fn fetch(&self, client: &'static plx_plex::plex::Client) -> Option<SourceBuild> {
+        // Host only: the origin never carries a token, and the query string is not logged.
+        plx_base::eventlog::log(&format!(
+            "hubs: source {} fetch gen={} host={}:{}",
+            self.sid.raw(),
+            self.seq,
+            client.host(),
+            client.port()
+        ));
         match &self.page {
             Some(page) if page.id == DECK_ID => {
                 let (mut lane, hidden) = self.lane.clone()?;
@@ -4137,8 +4145,9 @@ fn landed_ok(s: &mut Src, b: SourceBuild) -> Vec<HomeRowKey> {
     // parked it, or refused a quiet or page read, which logs no follow-up. The SLOT, never the
     // handle (a plex.tv username is the friend's, and the event log is what users send us).
     plx_base::eventlog::log(&format!(
-        "hubs: source {} ok — {} shelves, {} in CW",
+        "hubs: source {} ok gen={} — {} shelves, {} in CW",
         s.sid.raw(),
+        s.seq,
         b.shelves.len(),
         b.cw.len()
     ));
@@ -4171,7 +4180,7 @@ fn landed_fail(s: &mut Src) -> crate::stores::EndpointRefresh {
         if let Some(page) = s.page.take().filter(|page| page.reload) { s.stalled.push((page.id, page.key)); }
         s.page = None;
         s.retry_s = 0.0;
-        plx_base::eventlog::log(&format!("hubs: source {} page failed after {} attempts", s.sid.raw(), s.retry_n));
+        plx_base::eventlog::log(&format!("hubs: source {} page failed gen={} after {} attempts", s.sid.raw(), s.seq, s.retry_n));
         return crate::stores::EndpointRefresh { sid: s.sid };
     }
     if s.page.is_none() { s.state = HubState::Failed; }
@@ -4179,8 +4188,9 @@ fn landed_fail(s: &mut Src) -> crate::stores::EndpointRefresh {
     // whole recovery is invisible in the event log. The SLOT, never the handle: a plex.tv username
     // is the friend's, and the event log is what users send us.
     plx_base::eventlog::log(&format!(
-        "hubs: source {} FAILED (attempt {}) — retrying in {:.0}s",
+        "hubs: source {} FAILED gen={} (attempt {}) — retrying in {:.0}s",
         s.sid.raw(),
+        s.seq,
         s.retry_n,
         s.retry_s
     ));
@@ -4224,7 +4234,11 @@ fn kick_with(gen: u32, adapter: &PmsAdapter, s: &mut Src, scope: &BrowseScope, l
         || adapter.next_request.fetch_add(1, Ordering::Relaxed)) else { return None };
     for (window, _, _) in &mut request.windows { window.hidden = hidden_sections(scope, request.sid); }
     if let Some((_, hidden)) = &mut request.lane { *hidden = hidden_sections(scope, request.sid); }
-    plx_base::eventlog::log(&format!("hubs: source {} fetching (off-thread)", request.sid.raw()));
+    plx_base::eventlog::log(&format!(
+        "hubs: source {} fetching gen={} (off-thread)",
+        request.sid.raw(),
+        request.seq
+    ));
     launch(request);
     None
 }
@@ -4260,7 +4274,12 @@ fn settle_refused(state: &mut PmsState, adapter: &PmsAdapter) -> crate::stores::
     let refused = std::mem::take(&mut *adapter.refused.lock().unwrap_or_else(|e| e.into_inner()));
     let mut settled = false;
     for seq in refused {
-        let Some(s) = state.srcs.iter_mut().find(|s| s.fetching && s.seq == seq) else { continue };
+        let Some(s) = state.srcs.iter_mut().find(|s| s.fetching && s.seq == seq) else {
+            plx_base::eventlog::log(&format!(
+                "hubs: gen={seq} discarded — refused launch already superseded"
+            ));
+            continue;
+        };
         let sid = s.sid;
         settled = true;
         s.fetching = false;
@@ -4652,6 +4671,11 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
         // have since moved off, and one whose seq has been superseded describes an attempt this
         // source has already replaced. Either is dropped whole — neither committed nor blamed.
         let Some(s) = srcs.iter_mut().find(|s| s.sid == l.sid) else {
+            plx_base::eventlog::log(&format!(
+                "hubs: source {} gen={} discarded — source left the roster",
+                l.sid.raw(),
+                l.seq
+            ));
             continue; // its source left the roster while it was out
         };
         // The client OBJECT the request was made through is `resource.instance_gen()`, never the
@@ -4663,6 +4687,15 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
             })
         });
         if l.gen != cur || l.seq != s.seq || !lifecycle_matches {
+            plx_base::eventlog::log(&format!(
+                "hubs: source {} gen={} superseded — landing hub_gen={} seq={} current hub_gen={} seq={}",
+                l.sid.raw(),
+                l.seq,
+                l.gen,
+                l.seq,
+                cur,
+                s.seq
+            ));
             if l.gen == cur && l.seq == s.seq && !lifecycle_matches {
                 s.staged = None;
                 s.staged_carried.clear();
@@ -4804,10 +4837,11 @@ fn step_landings_with_scope(state: &mut PmsState, adapter: &PmsAdapter, dt: Opti
         let n = commit(state, build, live_tv_at);
         // The harness (`tests/mock_fps.py`) reads the first two numbers; new fields go AFTER them.
         plx_base::eventlog::log(&format!(
-            "hubs: landed — {n} items, {} shelves (merge {} us, catalog ~{} KB)",
+            "hubs: landed — {n} items, {} shelves (merge {} us, catalog ~{} KB) gen={}",
             hub_count(state),
             took.as_micros(),
-            bytes / 1024
+            bytes / 1024,
+            state.hub_gen
         ));
     }
     if dt.is_some() { endpoints.merge(pump_owed_quiet(state, adapter, scope, &mut *launch)); }
